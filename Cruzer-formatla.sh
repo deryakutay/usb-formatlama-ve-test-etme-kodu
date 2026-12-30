@@ -4,8 +4,23 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cd /
 trap 'echo "İşlem durdu. Satır $LINENO, komut: $BASH_COMMAND" >&2' ERR
 stop(){ echo "$*" >&2; exit 1; }
-for cmd in numfmt findmnt umount sfdisk udevadm lsblk blkid; do
-  command -v "$cmd" >/dev/null || stop "$cmd eksik. Fedora’da gerekli araçlar için sudo dnf install util-linux çalıştırın."
+case "${1-}" in
+  --test) mode=1 ;;
+  '')
+    printf '%s\n' '1) USB testi (biçimlendirmeden)' '2) USB biçimlendir (tüm veriler silinir)' '0) Çıkış'
+    read -rp 'İşlem seçin: ' mode
+    case $mode in
+      0) exit 0 ;;
+      1|2) ;;
+      *) stop 'Geçersiz işlem.' ;;
+    esac ;;
+  *) stop 'Kullanım: sudo bash Cruzer-formatla.sh [--test]' ;;
+esac
+(( EUID == 0 )) || stop 'Proje dizininde sudo bash Cruzer-formatla.sh çalıştırın.'
+required=(numfmt findmnt umount lsblk)
+if [[ $mode == 2 ]]; then required+=(sfdisk udevadm blkid); fi
+for cmd in "${required[@]}"; do
+  command -v "$cmd" >/dev/null || stop "$cmd eksik. README.md içindeki kurulum adımlarına bakın."
 done
 columns=PATH,TYPE,TRAN,RM,RO,SIZE,LOG-SEC,DISK-SEQ,MODEL,SERIAL
 devices=()
@@ -22,9 +37,6 @@ read -rp 'USB numarasını girin (0 = iptal): ' index
 [[ $index != 0 ]] || stop 'İptal edildi.'
 [[ $index =~ ^[1-9][0-9]{0,5}$ ]] && (( index <= ${#devices[@]} )) || stop 'Geçersiz cihaz numarası.'
 read -r d bytes sector seq <<< "${devices[index-1]}"
-[[ $sector == 512 || $sector == 4096 ]] || stop 'Sektör boyutu desteklenmiyor.'
-start=$((1048576 / sector))
-(( bytes > 1048576 && bytes / sector <= 4294967296 )) || stop 'Disk boyutu MBR için uygun değil.'
 check_usb(){
   [[ -b $d && $(lsblk -bdnro PATH,TYPE,TRAN,RM,RO,SIZE,LOG-SEC,DISK-SEQ "$d") == "$d disk usb 1 0 $bytes $sector $seq" ]] ||
     stop 'Seçilen USB doğrulanamadı. Cihaz listesini yenilemek için betiği yeniden çalıştırın.'
@@ -40,7 +52,55 @@ check_usb(){
 }
 check_usb
 lsblk -o NAME,SIZE,MODEL,SERIAL,FSTYPE,LABEL,MOUNTPOINTS "$d"
-(( EUID == 0 )) || stop 'Terminalde sudo bash ~/Bureau/Cruzer-formatla.sh çalıştırın.'
+tmp=$(mktemp -d)
+trap 'rm -f -- "$tmp/probe" "$tmp/errors"; rmdir -- "$tmp"' EXIT
+idle(){
+  check_usb
+  mounts=$(lsblk -nr -o MOUNTPOINTS "$d")
+  [[ -z ${mounts//[[:space:]]/} ]] || stop 'USB kullanımda. Dosya yöneticisindeki USB pencerelerini kapatın.'
+}
+unmount_usb(){
+  local p
+  check_usb
+  for p in "$d"[0-9]* "$d"; do
+    check_usb
+    [[ -b $p ]] || continue
+    if findmnt -rn -S "$p" >/dev/null; then umount "$p"; fi
+  done
+  idle
+}
+run_test(){
+  local target=$1
+  local -a options=()
+  local status=0
+  if [[ $test_mode == 2 ]]; then
+    options=(-w -t random)
+    echo 'Ctrl+C testi ve işlemi durdurur. USB biçimlendirilmemiş kalır.'
+  else
+    echo 'Ctrl+C okuma testini durdurur.'
+  fi
+  idle
+  trap 'echo "Test iptal edildi." >&2; exit 130' INT
+  badblocks -sv -b 4096 -e 1 -o "$tmp/errors" "${options[@]}" "$target" || status=$?
+  trap - INT
+  (( status == 0 )) && [[ -f $tmp/errors && ! -s $tmp/errors ]] || stop 'Bellek testi başarısız.'
+  echo 'Bellek testi geçti.'
+}
+if [[ $mode == 1 ]]; then
+  printf '%s\n' 'USB test menüsü' "1) $d diskinin tamamını salt okunur tara (bağlı bölümler ayrılır)" '0) Çıkış'
+  read -rp 'Test seçin: ' test_mode
+  case $test_mode in
+    0) exit 0 ;;
+    1) command -v badblocks >/dev/null || stop 'sudo dnf install e2fsprogs çalıştırın.' ;;
+    *) stop 'Geçersiz test seçimi.' ;;
+  esac
+  unmount_usb
+  run_test "$d"
+  exit 0
+fi
+[[ $sector == 512 || $sector == 4096 ]] || stop 'Sektör boyutu desteklenmiyor.'
+start=$((1048576 / sector))
+(( bytes > 1048576 && bytes / sector <= 4294967296 )) || stop 'Disk boyutu MBR için uygun değil.'
 read -rp 'Dosya sistemi seçin (1 = exFAT, 2 = FAT32): ' choice
 case ${choice,,} in
   1|exfat) format=exFAT; part_type=7; package=exfatprogs; tools=(mkfs.exfat fsck.exfat) ;;
@@ -77,8 +137,6 @@ make_fs(){
       mkfs.fat -F 32 "${args[@]}" "$1" ;;
   esac
 }
-tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/probe" "$tmp/errors"; rmdir -- "$tmp"' EXIT
 # Adın hedef dosya sisteminde aynen saklanabildiğini silmeden önce dene.
 if [[ -n $label ]]; then
   truncate -s 128M "$tmp/probe"
@@ -93,36 +151,9 @@ case $test_mode in
   1|2) command -v badblocks >/dev/null || stop 'sudo dnf install e2fsprogs çalıştırın.' ;;
   *) stop 'Geçersiz test seçimi.' ;;
 esac
-run_test(){
-  local -a options=()
-  local status=0
-  if [[ $test_mode == 2 ]]; then
-    options=(-w -t random)
-    echo 'Ctrl+C testi ve işlemi durdurur. USB biçimlendirilmemiş kalır.'
-  else
-    echo 'Ctrl+C okuma testini durdurur. Biçimlendirme tamamlandı.'
-  fi
-  idle
-  trap 'echo "Test iptal edildi." >&2; exit 130' INT
-  badblocks -sv -b 4096 -e 1 -o "$tmp/errors" "${options[@]}" "$p" || status=$?
-  trap - INT
-  (( status == 0 )) && [[ -f $tmp/errors && ! -s $tmp/errors ]] || stop 'Bellek testi başarısız.'
-  echo 'Bellek testi geçti.'
-}
 read -rp "$d üzerindeki TÜM bölümler ve veriler silinecek. Tek $format bölümü oluşturmak için SIL veya sil yazın: " answer
 [[ $answer == SIL || $answer == sil ]] || stop 'İptal edildi.'
-check_usb
-for p in "$d"[0-9]* "$d"; do
-  check_usb
-  [[ -b $p ]] || continue
-  if findmnt -rn -S "$p" >/dev/null; then umount "$p"; fi
-done
-idle(){
-  check_usb
-  mounts=$(lsblk -nr -o MOUNTPOINTS "$d")
-  [[ -z ${mounts//[[:space:]]/} ]] || stop 'USB kullanımda. Dosya yöneticisindeki USB pencerelerini kapatın.'
-}
-idle
+unmount_usb
 printf 'label: dos\n\nstart=%s, type=%s\n' "$start" "$part_type" | sfdisk --wipe always --wipe-partitions always "$d"
 udevadm settle
 idle
@@ -130,7 +161,7 @@ p=${d}1
 [[ $(lsblk -nrpo PATH "$d") == "$d"$'\n'"$p" ]] || stop 'Tek bölüm oluşturulduğu doğrulanamadı.'
 [[ -b $p && $(lsblk -bnro SIZE "$p") == $((bytes-1048576)) ]] || stop 'Yeni bölüm boyutu doğrulanamadı.'
 [[ $(lsblk -dnro PKNAME "$p") == "${d##*/}" ]] || stop 'Bölüm hedef diske ait değil.'
-if [[ $test_mode == 2 ]]; then run_test; fi
+if [[ $test_mode == 2 ]]; then run_test "$p"; fi
 idle
 make_fs "$p"
 sync
@@ -149,6 +180,6 @@ esac
 if [[ -n $label ]]; then
   [[ $(blkid -p -s LABEL -o value "$p") == "$label" ]] || stop 'USB adı doğrulanamadı.'
 fi
-if [[ $test_mode == 1 ]]; then run_test; fi
+if [[ $test_mode == 1 ]]; then run_test "$p"; fi
 echo "USB tek $format bölümü olarak hazır."
 lsblk -o NAME,SIZE,FSTYPE,LABEL "$d"
